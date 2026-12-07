@@ -38,6 +38,14 @@ Appuie sur une touche pour fermer la fenêtre.
 > à la prochaine mise à jour. Pour garder une version perso, enregistre-la
 > sous un autre nom.
 
+## Scripts fournis
+
+| Script | Rôle |
+|---|---|
+| `main.py` | Point d'entrée de Buildozer : ajoute le menu **Scripts** et ouvre Camera Finder / Camera Scripts dans de vrais panneaux Buildozer (onglets, épingle, flottant), rouverts à leur place au démarrage. ⚠️ Remplace le `main.py` existant. |
+| `CameraFinder.py` | Recherche de game objects par nom : favoris modifiables (avec dossier), filtre des dossiers Global et Camera, couleur par component, ouverture du script au clic. Remplace l'ancien `FindByName.py` (supprime-le à la main). |
+| `buildozer_updater.py` | Bouton et fenêtre de mise à jour, utilisables depuis les outils Python. |
+
 ## En cas de problème
 
 | Message ou situation | Solution |
