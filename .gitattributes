@@ -1,0 +1,2 @@
+# Windows batch files are stored with CRLF line endings, unconverted
+*.bat -text
