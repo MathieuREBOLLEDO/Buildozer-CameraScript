@@ -11,6 +11,9 @@ Docke dans Buildozer par main.py (DOCKABLE = True ci-dessous).
   - Code couleur par composant, avec une legende qui filtre les lignes.
   - Clic sur une ligne : selection dans le Game Tree ; si l'objet a un script
     (GC_SCRIPT_CONTEXT), ouverture dans le Script Editor.
+  - Recherche dans les scripts : pour chaque objet trouve, les scripts qui
+    l'appellent (dock Find, mode references), avec la boite de script et son
+    contexte, en lignes filles. Un clic ouvre le script sur cette boite.
   - Tri au clic sur les en-tetes de colonnes.
 
 Parcours depuis game_tree.get_invisible_root_object(), qui suit le working
@@ -105,10 +108,18 @@ LEGACY_SETTINGS_ORG = "FindByName"
 # main.py ouvre ce script dans un dock de Buildozer.
 DOCKABLE = True
 
+# Recherche dans les scripts (dock Find de Buildozer, app.get_finder()).
+MAX_SCRIPT_LOOKUPS = 50  # une requete par objet trouve : au-dela, on s'arrete
+FINDER_TIMEOUT_MS = 60000
+SCRIPTS_FILTER = "__scripts__"  # filtre de legende : objets appeles par un script
+
 UUID_ROLE = Qt.UserRole
 SCRIPT_ROLE = Qt.UserRole + 1
 COMPONENTS_ROLE = Qt.UserRole + 2
+USE_ROLE = Qt.UserRole + 3  # ligne fille : appel depuis un script (dict)
+USES_COUNT_ROLE = Qt.UserRole + 4
 PIN_ROLE = Qt.UserRole + 5
+PARENT_UUID_ROLE = Qt.UserRole + 6
 
 # ---------------------------------------------------------------------------
 # Theme (seul endroit a modifier pour les couleurs, polices et tailles)
@@ -169,10 +180,34 @@ TEXTS = {
         "open_script": "Open script on click",
         "open_script_tip": "A click on an object that has a script (GC_SCRIPT_CONTEXT) also "
         "opens it in the Script Editor.",
+        "filter_scripts": "Search in scripts",
+        "filter_scripts_tip": "For each object found, lists the scripts that call it: "
+        "which object's script, which box, and in what context. Click a line to open "
+        "the script on that box.",
         "legend_all": "All ({count})",
         "legend_tip": "Show only the objects with this component. Click again for all.",
+        "legend_scripts": "Called from scripts ({count})",
+        "legend_scripts_tip": "Show only the objects that at least one script calls.",
         "script_badge": "script",
-        "cols": ["Game Object", "Components", "UUID", "Path"],
+        "cols": ["Game Object", "Components / Script box", "Called from scripts",
+                 "UUID", "Path"],
+        "uses": "{count} call(s)",
+        "uses_none": "none",
+        "use_name": "↳ {name}",
+        "use_tip": "Called from the script of {name}\nBox: {box}\n{context}\n\n"
+        "Click to open the script on this box.",
+        "scripts_scan": "Scripts {index}/{total}: {name}",
+        "scripts_result": " {uses} script call(s) for {objects} object(s).",
+        "scripts_capped": " Scripts searched for the first {max} objects only: "
+        "narrow the search to see the rest.",
+        "scripts_unavailable": " Script search unavailable: the Find dock API "
+        "(app.get_finder) is missing.",
+        "scripts_errors": " Script search failed for {count} object(s): {error}",
+        "stop": "Stop",
+        "stopped": "Stopped.",
+        "use_opened": "Opened the script of {name} on this box.",
+        "use_open_fallback": "Box not found again; opened the script of {name}.",
+        "use_open_failed": "Could not open the script of {name}: {error}",
         "empty": "Pick a favorite, or type part of a name and press Search.",
         "need_text": "Type part of a name first.",
         "scanning": "Scanning {count} : {name}",
@@ -222,10 +257,34 @@ TEXTS = {
         "open_script": "Ouvrir le script au clic",
         "open_script_tip": "Un clic sur un objet qui a un script (GC_SCRIPT_CONTEXT) l'ouvre "
         "aussi dans le Script Editor.",
+        "filter_scripts": "Chercher dans les scripts",
+        "filter_scripts_tip": "Pour chaque objet trouve, liste les scripts qui l'appellent : "
+        "le script de quel objet, quelle boite, dans quel contexte. Un clic sur la ligne "
+        "ouvre le script sur cette boite.",
         "legend_all": "Tous ({count})",
         "legend_tip": "N'afficher que les objets qui ont ce composant. Recliquer pour tout voir.",
+        "legend_scripts": "Appeles par des scripts ({count})",
+        "legend_scripts_tip": "N'afficher que les objets qu'au moins un script appelle.",
         "script_badge": "script",
-        "cols": ["Game Object", "Composants", "UUID", "Path"],
+        "cols": ["Game Object", "Composants / Boite de script", "Appele par des scripts",
+                 "UUID", "Path"],
+        "uses": "{count} appel(s)",
+        "uses_none": "aucun",
+        "use_name": "↳ {name}",
+        "use_tip": "Appele par le script de {name}\nBoite : {box}\n{context}\n\n"
+        "Cliquer pour ouvrir le script sur cette boite.",
+        "scripts_scan": "Scripts {index}/{total} : {name}",
+        "scripts_result": " {uses} appel(s) dans les scripts pour {objects} objet(s).",
+        "scripts_capped": " Scripts cherches pour les {max} premiers objets seulement : "
+        "affinez la recherche pour voir la suite.",
+        "scripts_unavailable": " Recherche dans les scripts indisponible : l'API du dock "
+        "Find (app.get_finder) manque.",
+        "scripts_errors": " Recherche dans les scripts en echec pour {count} objet(s) : {error}",
+        "stop": "Arreter",
+        "stopped": "Arrete.",
+        "use_opened": "Script de {name} ouvert sur cette boite.",
+        "use_open_fallback": "Boite introuvable ; script de {name} ouvert.",
+        "use_open_failed": "Impossible d'ouvrir le script de {name} : {error}",
         "empty": "Choisissez un favori, ou tapez une partie du nom puis Chercher.",
         "need_text": "Tapez d'abord une partie du nom.",
         "scanning": "Analyse {count} : {name}",
@@ -391,6 +450,105 @@ def open_script(uuid):
     if isinstance(answer, dict) and answer.get("success") is False:
         return False, answer.get("error") or answer.get("message") or "?"
     return True, ""
+
+
+# ---------------------------------------------------------------------------
+# Recherche dans les scripts (dock Find)
+# ---------------------------------------------------------------------------
+
+
+def _answer(value):
+    """Les methodes app repondent un dict."""
+    return value if isinstance(value, dict) else {}
+
+
+def _finder():
+    app = _resolve("app")
+    getter = getattr(app, "get_finder", None)
+    if not callable(getter):
+        return None
+    try:
+        return getter()
+    except Exception:
+        return None
+
+
+def _error_text(answer):
+    return "{} {}".format(answer.get("error", ""), answer.get("message", "")).strip() or "?"
+
+
+def _use_key(use):
+    return (use["uuid"], use["box"], use["context"])
+
+
+def find_script_uses(uuid):
+    """
+    Scripts qui appellent le game object : (appels, erreur).
+    Un appel : {name, box, context, uuid, path, row} ; name/uuid/path sont ceux
+    de l'objet dont le script contient l'appel, box la boite, context son texte.
+    appels vaut None si l'API Find est absente.
+    """
+    finder = _finder()
+    if finder is None:
+        return None, ""
+    try:
+        answer = _answer(
+            finder.find(
+                "references",
+                text=None,
+                uuids=[uuid],
+                scope="project",
+                options={"ref_type": "game_objects", "search_in": ["scripts"]},
+                timeout_ms=FINDER_TIMEOUT_MS,
+            )
+        )
+    except Exception as exc:
+        return [], str(exc)
+    if not answer or answer.get("success") is False:
+        return [], _error_text(answer)
+    uses, seen = [], set()
+    for row in answer.get("results") or []:
+        cells = row.get("cells") or []
+        use = {
+            "name": row.get("name") or (cells[0] if cells else "?"),
+            "box": row.get("component") or "",
+            "context": row.get("value") or row.get("match") or "",
+            "uuid": _clean_uuid(row.get("game_object_uuid") or row.get("uuid")),
+            "path": row.get("path") or "",
+            "row": row.get("row"),
+        }
+        if _use_key(use) not in seen:
+            seen.add(_use_key(use))
+            uses.append(use)
+    return uses, ""
+
+
+def open_script_use(target_uuid, use):
+    """
+    Ouvre le script sur la boite de l'appel. Le dock Find ne garde que sa
+    derniere recherche : on la refait pour cet objet, puis on active la ligne.
+    Retourne (ok, repli utilise, erreur).
+    """
+    finder = _finder()
+    if finder is not None:
+        uses, _error = find_script_uses(target_uuid)
+        match = next((u for u in uses or [] if _use_key(u) == _use_key(use)), None)
+        if match is not None and match.get("row") is not None:
+            try:
+                answer = finder.activate_result(match["row"])
+                if not isinstance(answer, dict) or answer.get("success") is not False:
+                    return True, False, ""
+            except Exception:
+                pass
+    # Repli : selection de l'objet qui porte le script, et ouverture du script.
+    bz = _resolve("buildozer")
+    try:
+        if bz is not None:
+            bz.select_game_objects_by_uuids([use["uuid"]])
+    except Exception:
+        pass
+    ok, error = open_script(use["uuid"])
+    return ok, True, error
 
 
 # ---------------------------------------------------------------------------
@@ -670,6 +828,10 @@ class FavoritesDialog(QDialog):
         return result
 
 
+class _Cancelled(Exception):
+    """Recherche arretee par le bouton Arreter."""
+
+
 class CameraFinderDialog(QDialog):
     def __init__(self, parent=None):
         super(CameraFinderDialog, self).__init__(parent)
@@ -683,7 +845,9 @@ class CameraFinderDialog(QDialog):
         self._colors = _load_json("component_colors", {})  # composant -> index de palette
         self._icons = {}
         self._legend_filter = None
+        self._legend_counts = {}
         self._busy = False
+        self._cancel = False
         self._mono = QFont(THEME["font_mono"])
         self._mono.setStyleHint(QFont.Monospace)
         if hasattr(self._mono, "setFamilies"):
@@ -758,6 +922,8 @@ class CameraFinderDialog(QDialog):
         self._camera_only = self._toggle(filters, "filter_camera", "camera_only", False)
         filters.addSpacing(18)
         self._open_script = self._toggle(filters, "open_script", "open_script", True)
+        filters.addSpacing(18)
+        self._search_scripts = self._toggle(filters, "filter_scripts", "search_scripts", True)
         filters.addStretch(1)
         layout.addLayout(filters)
 
@@ -774,16 +940,17 @@ class CameraFinderDialog(QDialog):
         self._tree = QTreeWidget()
         self._tree.setHeaderLabels(_t("cols"))
         self._tree.setAlternatingRowColors(True)
-        self._tree.setRootIsDecorated(False)
+        self._tree.setRootIsDecorated(True)  # appels dans les scripts en lignes filles
         self._tree.setUniformRowHeights(True)
         self._tree.setSelectionMode(QAbstractItemView.SingleSelection)
         header = self._tree.header()
-        for column in range(3):
+        for column in range(4):
             header.setSectionResizeMode(column, QHeaderView.Interactive)
-        header.setSectionResizeMode(3, QHeaderView.Stretch)
-        self._tree.setColumnWidth(0, 240)
-        self._tree.setColumnWidth(1, 260)
-        self._tree.setColumnWidth(2, 270)
+        header.setSectionResizeMode(4, QHeaderView.Stretch)
+        self._tree.setColumnWidth(0, 260)
+        self._tree.setColumnWidth(1, 240)
+        self._tree.setColumnWidth(2, 300)
+        self._tree.setColumnWidth(3, 120)
         self._tree.itemClicked.connect(self._on_item_clicked)
         _make_sortable(self._tree)
         layout.addWidget(self._tree, 1)
@@ -825,7 +992,7 @@ class CameraFinderDialog(QDialog):
 
     def _show_empty(self, text, color=None):
         self._tree.clear()
-        item = SortableItem([text, "", "", ""])
+        item = SortableItem([text, "", "", "", ""])
         item.setFlags(Qt.ItemIsEnabled)
         item.setData(0, PIN_ROLE, 1)
         item.setForeground(0, QBrush(QColor(color or THEME["muted"])))
@@ -880,9 +1047,12 @@ class CameraFinderDialog(QDialog):
     def _on_progress(self, count, name):
         self._status.setText(_t("scanning", count=count, name=name))
         QApplication.processEvents()
+        if self._cancel:
+            raise _Cancelled()
 
     def search(self):
         if self._busy:
+            self._cancel = True  # le bouton sert alors d'Arreter
             return
         text = self._edit.text().strip()
         folder = self._folder.text().strip()
@@ -904,7 +1074,8 @@ class CameraFinderDialog(QDialog):
                 return
 
         self._busy = True
-        self._search_button.setEnabled(False)
+        self._cancel = False
+        self._search_button.setText(_t("stop"))
         try:
             found, scanned, filtered = find_by_name(
                 game_tree,
@@ -915,25 +1086,77 @@ class CameraFinderDialog(QDialog):
                 camera_only=self._camera_only.isChecked(),
                 progress=self._on_progress,
             )
-            self._populate(found)
+            items = self._populate(found)
             if found:
-                self._status.setText(
-                    _t("result", found=len(found), text=text, scope=scope,
-                       scanned=scanned, filtered=filtered)
-                )
+                status = _t("result", found=len(found), text=text, scope=scope,
+                            scanned=scanned, filtered=filtered)
+                self._status.setText(status)
+                if self._search_scripts.isChecked():
+                    self._status.setText(status + self._search_script_uses(items))
             else:
                 self._show_empty(_t("none", text=text, scope=scope))
                 self._status.setText(_t("none", text=text, scope=scope))
+        except _Cancelled:
+            self._status.setText(self._status.text() + "  " + _t("stopped"))
         except Exception as exc:
             print(traceback.format_exc())
             QMessageBox.critical(self, self.windowTitle(), str(exc))
         finally:
             self._busy = False
-            self._search_button.setEnabled(True)
+            self._search_button.setText(_t("search"))
+
+    def _search_script_uses(self, items):
+        """Ajoute sous chaque objet les appels depuis les scripts. Texte de bilan."""
+        if _finder() is None:
+            return _t("scripts_unavailable")
+        targets = items[:MAX_SCRIPT_LOOKUPS]
+        total_uses, called, errors = 0, 0, []
+        for index, item in enumerate(targets, 1):
+            name = item.text(0)
+            self._status.setText(_t("scripts_scan", index=index, total=len(targets), name=name))
+            QApplication.processEvents()
+            if self._cancel:
+                raise _Cancelled()
+            uses, error = find_script_uses(item.data(0, UUID_ROLE))
+            if error:
+                errors.append(error)
+            self._add_uses(item, uses or [])
+            total_uses += len(uses or [])
+            called += 1 if uses else 0
+        self._build_legend(self._legend_counts, len(items), called)
+        note = _t("scripts_result", uses=total_uses, objects=called)
+        if len(items) > MAX_SCRIPT_LOOKUPS:
+            note += _t("scripts_capped", max=MAX_SCRIPT_LOOKUPS)
+        if errors:
+            note += _t("scripts_errors", count=len(errors), error=errors[0])
+        return note
+
+    def _add_uses(self, parent, uses):
+        parent.setText(2, _t("uses", count=len(uses)) if uses else _t("uses_none"))
+        parent.setForeground(2, QBrush(QColor(THEME["text" if uses else "muted"])))
+        parent.setData(0, USES_COUNT_ROLE, len(uses))
+        parent_uuid = parent.data(0, UUID_ROLE)
+        for use in uses:
+            child = SortableItem([
+                _t("use_name", name=use["name"]), use["box"], use["context"],
+                use["uuid"], use["path"],
+            ])
+            child.setData(0, USE_ROLE, use)
+            child.setData(0, PARENT_UUID_ROLE, parent_uuid)
+            child.setForeground(1, QBrush(QColor(THEME["muted"])))
+            child.setFont(3, self._mono)
+            child.setFont(4, self._mono)
+            tip = _t("use_tip", name=use["name"], box=use["box"] or "?", context=use["context"])
+            for column in range(5):
+                child.setToolTip(column, tip)
+            parent.addChild(child)
+        parent.setExpanded(0 < len(uses) <= 5)
 
     def _populate(self, nodes):
+        """Une ligne par objet. Retourne les lignes, dans l'ordre des objets."""
         self._tree.clear()
         counts = {}
+        items = []
         for node in nodes:
             names = _component_names(node)
             specific = [n for n in names if n not in GENERIC_COMPONENTS]
@@ -946,7 +1169,7 @@ class CameraFinderDialog(QDialog):
                 label = (label + "  [" + _t("script_badge") + "]").strip()
             uuid = _clean_uuid(_call(node, "get_uuid"))
             path = _call(node, "get_path")
-            item = SortableItem([_call(node, "get_name"), label, uuid, path])
+            item = SortableItem([_call(node, "get_name"), label, "", uuid, path])
             item.setData(0, UUID_ROLE, uuid)
             item.setData(0, SCRIPT_ROLE, has_script)
             item.setData(0, COMPONENTS_ROLE, names)
@@ -956,15 +1179,18 @@ class CameraFinderDialog(QDialog):
                 item.setForeground(1, QBrush(QColor(color)))
             else:
                 item.setForeground(1, QBrush(QColor(THEME["muted"])))
-            item.setFont(2, self._mono)
             item.setFont(3, self._mono)
+            item.setFont(4, self._mono)
             item.setToolTip(1, "\n".join(names))
-            item.setToolTip(3, path)
+            item.setToolTip(4, path)
             self._tree.addTopLevelItem(item)
+            items.append(item)
         _resort(self._tree)
+        self._legend_counts = counts
         self._build_legend(counts, len(nodes))
+        return items
 
-    def _build_legend(self, counts, total):
+    def _build_legend(self, counts, total, called=None):
         for button in self._legend_group.buttons():
             self._legend_group.removeButton(button)
         _clear_layout(self._legend_layout)
@@ -979,6 +1205,14 @@ class CameraFinderDialog(QDialog):
         all_button.clicked.connect(lambda: self._apply_legend(None))
         self._legend_group.addButton(all_button)
         self._legend_layout.addWidget(all_button)
+        if called:
+            button = QPushButton(_t("legend_scripts", count=called))
+            button.setObjectName("legend")
+            button.setCheckable(True)
+            button.setToolTip(_t("legend_scripts_tip"))
+            button.clicked.connect(lambda checked=False: self._apply_legend(SCRIPTS_FILTER))
+            self._legend_group.addButton(button)
+            self._legend_layout.addWidget(button)
         for name in sorted(counts, key=lambda n: (-counts[n], n)):
             button = QPushButton("{}  {}".format(name, counts[name]))
             button.setObjectName("legend")
@@ -994,10 +1228,32 @@ class CameraFinderDialog(QDialog):
         self._legend_filter = component
         for index in range(self._tree.topLevelItemCount()):
             item = self._tree.topLevelItem(index)
+            if component == SCRIPTS_FILTER:
+                item.setHidden(not item.data(0, USES_COUNT_ROLE))
+                continue
             names = item.data(0, COMPONENTS_ROLE) or []
             item.setHidden(component is not None and component not in names)
 
+    def _open_use(self, item):
+        """Ligne fille : ouvre le script qui appelle l'objet, sur la boite."""
+        use = item.data(0, USE_ROLE)
+        if self._busy or not isinstance(use, dict):
+            return
+        self._busy = True
+        try:
+            ok, fallback, error = open_script_use(item.data(0, PARENT_UUID_ROLE), use)
+        finally:
+            self._busy = False
+        if not ok:
+            key = "use_open_failed"
+        else:
+            key = "use_open_fallback" if fallback else "use_opened"
+        self._status.setText(_t(key, name=use.get("name", "?"), error=error))
+
     def _on_item_clicked(self, item, column=0):
+        if item is not None and item.data(0, USE_ROLE) is not None:
+            self._open_use(item)
+            return
         uuid = item.data(0, UUID_ROLE) if item is not None else None
         if not uuid:
             return
